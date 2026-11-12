@@ -1553,7 +1553,21 @@
   dom-top.core/reducer's glued together, plus metadata. Takes a map with
   metadata (e.g. :name, :associative?, ...) and two lists: one for the reducer,
   ne for the combiner. Turns each of those lists into a reducer fn using
-  `dom-top.core/reducer`, then turns the whole thing into a fold."
+  `dom-top.core/reducer`, then turns the whole thing into a fold. For example:
+
+      (f/loopf {:name         :fold-mean-legs
+                :associative? true
+                :asap?        false}
+        ([sum 0, count 0]
+         [dog]
+         (recur (+ sum (:legs dog)) (inc count))
+         [count sum])
+        ([count 0, sum 0]
+         [[chunk-count chunk-sum]]
+         (recur (+ count chunk-count) (+ sum chunk-sum))
+         (if (pos? count)
+           (/ sum count)
+           :nan))))"
   [metadata reducer-forms combiner-forms]
   `(let [reducer-fn#  (dt/reducer ~@reducer-forms)
          combiner-fn# (dt/reducer ~@combiner-forms)]
