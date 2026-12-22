@@ -1,7 +1,8 @@
 (ns jepsen.history.fold-test
   (:require [cheshire.core :as json]
             [clojure [pprint :refer [pprint]]
-                     [test :refer :all]]
+                     [test :refer :all]
+                     [walk :as walk]]
             [clojure.java [io :as io]
                           [shell :refer [sh]]]
             [clojure.test.check [clojure-test :refer :all]
@@ -205,6 +206,68 @@
    :combiner          +
    :post-combiner     identity})
 
+(def fold-cute-examples-gen
+  "A fold which takes the first n dogs with cuteness at least `cuteness`. This
+  stresses early return."
+  (gen/let [n        small-pos-int
+            cuteness small-pos-int
+            assoc?    gen/boolean]
+    (let [; We want to match freuently
+          cuteness (quot cuteness 10)]
+      {:name         :cute-examples
+       :associative? assoc?
+       :asap?        true
+       :model (fn model [fold chunk-size dogs]
+                (->> dogs
+                     (filter #(<= cuteness (:cuteness %)))
+                     (take n)))
+       :reducer-identity (constantly [])
+       :reducer (fn reducer [dogs dog]
+                  (if (<= cuteness (:cuteness dog))
+                    (let [dogs' (conj dogs dog)]
+                      (if (= n (count dogs'))
+                        (reduced dogs')
+                        dogs'))
+                    dogs))
+       :post-reducer identity
+       :combiner-identity (constantly [])
+       :combiner (fn combiner [dogs1 dogs2]
+                   (let [n1 (count dogs1)]
+                     (if (= n n1)
+                       (reduced dogs1) ; Done
+                       (let [dogs (into dogs1 (take (- n n1) dogs2))]
+                         (if (= n (count dogs))
+                           (reduced dogs)
+                           dogs)))))
+       :post-combiner identity})))
+
+(def fold-first-legs-double-reduced-gen
+  "A fold which intentionally returns the reduced legs of the first dog. We use
+  a *doubly* reduced value to make sure we're not unwrapping too many reduced
+  wrappers."
+  (gen/let [assoc? gen/boolean]
+    {:name              :first-legs-double-reduced
+     :associative?      assoc?
+     :asap?             true
+     :model             (fn model [fold chunk-size dogs]
+                          (when-let [l (:legs (first dogs))]
+                            (reduced l)))
+     :reducer-identity  (constantly nil)
+     :reducer           (fn reducer [acc dog]
+                          (assert (nil? acc))
+                          (reduced (reduced (:legs dog))))
+     :post-reducer      identity
+     :combiner-identity (constantly nil)
+     :combiner          (fn combiner [acc x]
+                          (assert (nil? acc))
+                          (when x
+                            (assert (reduced? x))
+                            (reduced x)))
+     :post-combiner     (fn post-combiner [x]
+                          (when x
+                            (assert (reduced? x))
+                            x))}))
+
 (def fold-count-gen
   "Generates a fold that counts elements."
   (gen/let [assoc? (gen/elements [true false])]
@@ -406,6 +469,8 @@
              fold (gen/one-of
                     [fold-type-gen
                      fold-count-gen
+                     fold-cute-examples-gen
+                     fold-first-legs-double-reduced-gen
                      fold-mean-cuteness-gen
                      fold-mean-legs-gen
                      fold-mut-legs-gen])]
@@ -829,7 +894,7 @@
         ]
     (if-not combiner
       post-reduced
-      (let [combined (combiner (combiner-identity) post-reduced)
+      (let [combined (unreduced (combiner (combiner-identity) post-reduced))
             ;_ (prn :combined (f/ary->vec combined))
             post-combined (post-combiner combined)
             ;_ (prn :post-combined post-combined)
@@ -840,6 +905,16 @@
   "Nanos to seconds"
   [nanos]
   (float (/ nanos 1000000000)))
+
+(defn unbox-reduced
+  "Walks a structure, replacing any reduced values with `[::reduced x]`, so
+  they can be compared for equality."
+  [x]
+  (walk/prewalk (fn [x]
+                  (if (reduced? x)
+                    [::reduced @x]
+                    x))
+                x))
 
 (defn test-fold
   "Runs fold on folder, returning a test.check Result"
@@ -858,7 +933,9 @@
     ;      "model"  (secs (- t2 t1)))
     (reify Result
       (pass? [_]
-        (= model-res reduce-res exec-res))
+        (= (unbox-reduced model-res)
+           (unbox-reduced reduce-res)
+           (unbox-reduced exec-res)))
 
       (result-data [_]
         {:name   (:name fold)

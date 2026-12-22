@@ -359,6 +359,16 @@
     :join-accs          A function which joins together accumulators from the
                         original and new fold. Works on both reduce and combine
                         accumulators. Returns an accumulator for the new fold.
+                        If every fold's accumulator is reduced, returns a
+                        reduced accumulator as well.
+
+    :join-post-reduced  Like join-accs, but for joining
+                        post-reduced/post-combined values.
+
+    :split-accs         A function which splits a fused accumulator (or
+                        post-reduced value) into [old-acc new-acc]. If the
+                        fused accumulator is reduced, old-acc and new-acc will
+                        be reduced as well.
 
   Works with both folds that have combiners and those that don't.
 
@@ -385,27 +395,47 @@
         ; The shape here is going to depend on whether the original fold was a
         ; FusedFold (in which case it has an array of accs) or a normal fold
         ; (in which case it has a single acc).
-        join-accs (if (fused? old-fold)
-                    ; Old fold has an array; new fold has a single acc.
-                    (fn join-fused [^objects old-accs, new-acc]
-                      (let [old-n (alength old-accs)
-                            accs' (object-array (inc old-n))]
-                        (System/arraycopy old-accs 0 accs' 0 old-n)
-                        (aset accs' old-n new-acc)
-                        accs'))
-                    ; Construct tuples
-                    (fn join-unfused [old-acc new-acc]
-                      (object-array [old-acc new-acc])))
+        join-post-reduced
+        (if (fused? old-fold)
+          ; Old fold has an array; new fold has a single acc.
+          (fn join-fused [old-accs, new-acc]
+            (let [^objects old-accs (unreduced old-accs)
+                  old-n (alength old-accs)
+                  accs' (object-array (inc old-n))]
+              (System/arraycopy old-accs 0 accs' 0 old-n)
+              (aset accs' old-n new-acc)
+              accs'))
+          ; Base case: construct a 2-element array.
+          (fn join-unfused [old-acc new-acc]
+            (object-array [old-acc new-acc])))
+
+        join-accs (fn join-accs [old-acc new-acc]
+                    (let [^objects accs (join-post-reduced old-acc new-acc)]
+                      (loop [i 0]
+                        (if (< i n)
+                          (if (reduced? (aget accs i))
+                            (recur (unchecked-inc-int i))
+                            accs)
+                          ; Every fold is done
+                          (reduced accs)))))
+
         split-accs (if (fused? old-fold)
                      ; Old fold has an array; new fold has a single acc.
-                     (fn split-fused [^objects accs]
-                       (let [old-n    (dec n)
-                             old-accs (object-array old-n)]
+                     (fn split-fused [accs]
+                       (let [reduced?      (reduced? accs)
+                             ^objects accs (if reduced? @accs accs)
+                             old-n         (dec n)
+                             old-accs      (object-array old-n)]
                          (System/arraycopy accs 0 old-accs 0 old-n)
-                         [old-accs (aget accs old-n)]))
-                     ; Both simple folds
-                     (fn split-unfused [^objects accs]
-                       [(aget accs 0) (aget accs 1)]))
+                         [(if reduced?
+                            ; We need to propagate our reduced array wrapper
+                            (reduced old-accs)
+                            old-accs)
+                          (aget accs old-n)]))
+                     ; Both simple folds.
+                     (fn split-unfused [accs]
+                       (let [^objects accs (unreduced accs)]
+                         [(aget accs 0) (aget accs 1)])))
 
         ; The reducer identity constructs an array of reducer identities
         reducer-identity
@@ -421,15 +451,26 @@
         ; executor's queue.
         reducers (object-array (map :reducer folds'))
         reducer (fn reducer [^objects accs x]
-                  (loop [i 0]
+                  (loop [i             0  ; Index of the current fold
+                         reduced-count 0] ; How many folds are reduced?
                     (if (< i n)
-                      (let [reducer (aget reducers i)
-                            acc     (aget accs i)
-                            acc'    (reducer acc x)]
-                        (aset accs i acc')
-                        (recur (unchecked-inc-int i)))
-                      ; Done
-                      accs)))
+                      (let [acc (aget accs i)]
+                        (if (reduced? acc)
+                          ; This fold's accumulator is reduced; we can skip it.
+                          (recur (unchecked-inc-int i)
+                                 (unchecked-inc-int reduced-count))
+                          (let [reducer (aget reducers i)
+                                acc'    (reducer acc x)]
+                            (aset accs i acc')
+                            (recur (unchecked-inc-int i)
+                                   (if (reduced? acc')
+                                     (unchecked-inc-int reduced-count)
+                                     reduced-count)))))
+                      ; Done with all folds
+                      (if (== reduced-count n)
+                        ; Every fold is now reduced; we're all done.
+                        (reduced accs)
+                        accs))))
         post-reducer  (if combiner?
                         ; Post-reducers just update each field in the array.
                         ; We can clobber it in-place.
@@ -439,7 +480,7 @@
                             (loop [i 0]
                               (if (< i n)
                                 (let [post-reducer (aget post-reducers i)
-                                      acc          (aget accs i)
+                                      acc          (unreduced (aget accs i))
                                       acc'         (post-reducer acc)]
                                   (aset accs i acc')
                                   (recur (unchecked-inc-int i)))
@@ -450,8 +491,8 @@
                               new-post-reducer (:post-reducer new-fold)]
                           (fn post-reducer-unlift [accs]
                             (let [[old-acc new-acc] (split-accs accs)]
-                              [(old-post-reducer old-acc)
-                               (new-post-reducer new-acc)]))))
+                              [(old-post-reducer (unreduced old-acc))
+                               (new-post-reducer (unreduced new-acc))]))))
         ; Combiners: same deal
         combiner-identity (when combiner?
                             (fn combiner-identity []
@@ -462,15 +503,26 @@
         combiners (object-array (map :combiner folds'))
         combiner (when combiner?
                    (fn combiner [^objects accs ^objects xs]
-                     (loop [i 0]
+                     (loop [i             0  ; Index of current fold
+                            reduced-count 0] ; Number of reduced fold accs
                        (if (< i n)
-                         (let [combiner (aget combiners i)
-                               acc (aget accs i)
-                               x   (aget xs i)
-                               acc' (combiner acc x)]
-                           (aset accs i acc')
-                           (recur (unchecked-inc-int i)))
-                         accs))))
+                         (let [acc (aget accs i)]
+                           (if (reduced? acc)
+                             (recur (unchecked-inc-int i)
+                                    (unchecked-inc-int reduced-count))
+                             (let [combiner (aget combiners i)
+                                   x        (aget xs i)
+                                   acc'     (combiner acc x)]
+                               (aset accs i acc')
+                               (recur (unchecked-inc-int i)
+                                      (if (reduced? acc')
+                                        (unchecked-inc-int reduced-count)
+                                        reduced-count)))))
+                         ; Done with all folds
+                         (if (== reduced-count n)
+                           ; Every fold is reduced; we can stop combining!
+                           (reduced accs)
+                           accs)))))
         ; Turn things back into a pair of [old-res new-res] on the way
         ; out.
         old-post-combiner (:post-combiner old-fold)
@@ -478,8 +530,8 @@
         post-combiner (when combiner?
                         (fn post-combiner [accs]
                           (let [[old-acc new-acc] (split-accs accs)]
-                            [(old-post-combiner old-acc)
-                             (new-post-combiner new-acc)])))
+                            [(old-post-combiner (unreduced old-acc))
+                             (new-post-combiner (unreduced new-acc))])))
         fused (map->FusedFold
                 {:name              [(:name old-fold) (:name new-fold)]
                  :associative?      (and (:associative? old-fold)
@@ -495,6 +547,7 @@
                  :folds             folds'})]
     {:fused               fused
      :join-accs           join-accs
+     :join-post-reduced   join-post-reduced
      :split-accs          split-accs}))
 
 ; Task construction
@@ -644,12 +697,10 @@
                       [task]
                       (fn deliver [[combined]]
                         ; (info :deliver combined)
-                        (try
-                          (let [combined (unreduced combined)
-                                res (if post-combiner
-                                      (post-combiner combined)
-                                      combined)]
-                            (deliver-fn res))
+                        (try (let [res (if post-combiner
+                                         (post-combiner (unreduced combined))
+                                         combined)]
+                               (deliver-fn res))
                           (finally
                             (when executor (clear-old-passes! executor))))))
          ; If something goes wrong in our pipeline, we deliver a CapturedThrow
@@ -1041,7 +1092,7 @@
         old-fold             (:fold old-pass)
         new-fold             (:fold new-pass)
         ; Fuse folds
-        {:keys [fused join-accs split-accs]}
+        {:keys [fused join-accs join-post-reduced split-accs]}
         (fuse old-fold new-fold)
         _ (when-not (:name old-fold)
             (warn :malformed-old-fold
@@ -1232,7 +1283,7 @@
                              rt)))))
 
         ; Either looks up the reduce task at index i, or creates a join from
-        ; the existing old/new combine tasks.
+        ; the existing old/new reduce tasks.
         reduce-task!
         (fn reduce-task! [i]
           (or (aget reduce-tasks i)
@@ -1245,8 +1296,8 @@
                            (or (task/ran? old-rt)
                                (task/has-task? @vstate old-rt)))
                   (aset reduce-tasks i
-                        (task! make-join-task [:join-reduce i] join-accs
-                               old-rt new-rt))))))
+                        (task! make-join-task [:join-reduce i]
+                               join-post-reduced old-rt new-rt))))))
 
         ; Either looks up the combine task at index i, or creates a join from
         ; the existing old/new combine tasks.
