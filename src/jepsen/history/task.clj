@@ -167,10 +167,32 @@
   (instance? CapturedThrow x))
 
 (defn throw-captured
-  "Rethrows a captured throwable."
+  "Rethrows a captured throwable, or returns other values."
   [^CapturedThrow x]
   (if (instance? CapturedThrow x)
-    (throw (.throwable x))
+    ; This is a little awkward. Normally transferring exceptions across
+    ; threads/callsites wraps the original error in an ExecutionException. This
+    ; is nice because the exception .getCause chain maintains the causal
+    ; sequence that led to the error. However, it is absolutely miserable for
+    ; people trying to reliably *catch* those exceptions, because they can no
+    ; longer reliably dispatch on type, and may have to unwrap multiple layers
+    ; of ExecutionExceptions recursively at each catch site. I'd rather not
+    ; mess up catch blocks. So, instead...
+    (let [t (.throwable x)]
+      (if (instance? clojure.lang.ExceptionInfo t)
+        ; For ExceptionInfos, we throw a new ex-info with the same data and
+        ; message, plus the original ex-info as a cause. That'll catch
+        ; equivalently.
+        (throw (ex-info (ex-message t) (ex-data t) t))
+        ; For any other exception, we tack on the local stack as if it had been
+        ; a suppressed exception. It's not *really* suppressed, but this way
+        ; you get the original exception, plus our local stack *somewhere* in
+        ; the trace.
+        (do (.addSuppressed ^Throwable t
+                            (RuntimeException.
+                              "Rethrown by jepsen.history.task"))
+            (throw t))))
+    ; Otherwise, just return x.
     x))
 
 ; Tasks
