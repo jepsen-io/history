@@ -154,12 +154,12 @@
 
 (defmacro capture-throw
   "Evaluates body in a try, capturing any exception thrown and returning it
-  in a CapturedThrowable box. Helpful for error propagation."
+  in a CapturedThrow box. Helpful for error propagation."
   [& body]
   `(try
     ~@body
     (catch Throwable t
-      (CapturedThrowable. t))))
+      (CapturedThrow. t))))
 
 (defn captured-throw?
   "Is something a captured throwable?"
