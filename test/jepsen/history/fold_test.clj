@@ -496,16 +496,12 @@
                       (Thread/sleep 100)
                       ((:reducer fold) acc x)))))
 
-(defn concurrent-pass
-  "Constructs a fresh concurrent pass over chunks. Always does a type pass; we
-  don't actually run these, and it makes debugging easier."
-  [chunks]
-  (f/pass (fold-type (rand-nth [:a :b :c :d])) chunks))
-
 (defn concurrent-pass-gen
   "Generates a fresh concurrent pass over chunks."
   [chunks]
-  (concurrent-pass chunks))
+  ; We always want combiners
+  (gen/let [fold (basic-fold-gen true)]
+    (f/pass fold chunks)))
 
 (defn launch-concurrent-pass-gen
   "Simulates launching a concurrent pass on state. Returns a generator of
@@ -576,10 +572,11 @@
                 (assoc state :effects (:effects (t/state))))))))))
 
 (defn join-concurrent-passes
-  "Joins a series of concurrent passes together. Takes a list of chunks, then
-  takes a vector of task executor steps to take before joining each new pass.
+  "Joins a series of concurrent passes together. Takes a list of chunks, a
+  vector of task executor steps to take before joining each new pass, and a
+  vector of folds to join.
 
-  Returns a seq of maps, one for each pass launched, of the form:
+  Returns a vector of maps, one for each pass joined, of the form:
 
     {:chunks
      :state0   The state before the executor did anything
@@ -588,11 +585,11 @@
      :old-pass
      :new-pass
      :pass}"
-  [{:keys [chunks task-steps]}]
+  [{:keys [chunks task-steps folds]}]
   ; First, get an initial pass launched
   (let [[state0 pass0] (f/launch-concurrent-pass
                          (t/state)
-                         (concurrent-pass chunks))
+                         (f/pass (first folds) chunks))
         pass-count (count task-steps)]
     ; Now step through passes
     (loop [results    []
@@ -605,7 +602,7 @@
         (let [; Apply steps
               state (apply-task-state-steps state0 (nth task-steps pass-i))
               ; Join new pass
-              new-pass (concurrent-pass chunks)
+              new-pass (f/pass (nth folds (inc pass-i)) chunks)
               [state' pass'] (f/join-concurrent-pass
                                state pass new-pass)]
           (recur (conj results {:chunks   chunks
@@ -626,12 +623,17 @@
                ; No real diff between 5 chunks and 50, and ditto, we want small
                ; numbers of steps.
                (inc (/ size chunk-scale 2)))
-             (gen/let [chunks (gen/not-empty (gen/vector (gen/return [])))
+             (gen/let [chunks (gen/not-empty (gen/vector dogs-gen))
                        pass-count small-pos-int
                        ; Before each pass, some task steps to take
-                       task-steps (gen/vector task-state-steps-gen pass-count)]
+                       task-steps (gen/vector task-state-steps-gen pass-count)
+                       ; The folds we're going to join together. Concurrent
+                       ; folds must have a combiner.
+                       folds (gen/vector (basic-fold-gen true)
+                                         (inc pass-count))]
                {:chunks     chunks
-                :task-steps task-steps})))
+                :task-steps task-steps
+                :folds      folds})))
 
 (defn passing-result
   "A simple passing result."
@@ -824,11 +826,22 @@
                :new-pass (dissoc new-pass :fold :deliver)
                :pass     (dissoc pass :fold :deliver))))))
 
+(defn unbox-reduced
+  "Walks a structure, replacing any reduced values with `[::reduced x]`, so
+  they can be compared for equality."
+  [x]
+  (walk/prewalk (fn [x]
+                  (if (reduced? x)
+                    [::reduced @x]
+                    x))
+                x))
+
 (defn join-concurrent-passes-result
   "Takes inputs for join-concurrent-passes and returns a test.check result.
   Basically checks each step of the join process independently, then finishes
-  the scheduler and asserts all folds terminate."
-  [inputs]
+  the scheduler and asserts all folds produce the same results that their
+  models would have."
+  [{:keys [chunks] :as inputs}]
   (let [steps (join-concurrent-passes inputs)
         ; Check passes individually
         pass-results (mapv join-concurrent-pass-result steps)
@@ -838,16 +851,32 @@
     ;(prn)
     ;(prn :exhausting-state)
     ;(prn :state state')
-    (let [term-results
-          (->> steps
-               (map (fn [step]
-                      (let [pass   (:new-pass step)
-                            result (:result pass)]
-                        ; (prn :result result)
-                        (if (realized? result)
-                          (passing-result)
-                          (err :nontermination result))))))]
-      (all-results (concat pass-results term-results)))))
+    (let [dogs (vec (apply concat chunks))
+          passes (cons (:old-pass (first steps))
+                       (map :new-pass steps))
+          term-results
+          (->> passes
+               (mapv (fn [{:keys [fold result] :as pass}]
+                      ; (prn :result result)
+                      (cond ; This pass never finished
+                            (not (realized? result))
+                            (err [:nontermination (:name fold)] result)
+
+                            ; Something blew up
+                            (t/captured-throw? @result)
+                            (err [:crashed (:name fold)]
+                                 (:throwable @result))
+
+                            ; Great, we produced a result. Was it what we
+                            ; expected?
+                            :else
+                            (let [expected ((:model fold) fold nil dogs)]
+                              (if (= (unbox-reduced expected)
+                                     (unbox-reduced @result))
+                                (passing-result)
+                                (err [:wrong-result (:name fold)]
+                                     expected @result)))))))]
+    (all-results (concat pass-results term-results)))))
 
 ; Cheat sheet for REPL work here:
 #_ (do
@@ -866,8 +895,9 @@
     (-> qc :shrunk :smallest first ft/join-concurrent-passes-result res/result-data pprint)
     )
 
-; We try to verify that concurrent pass join plans, you know, make *sense*
-; without actually executing them.
+; This spec constructs passes and steps through the fold state machine by hand,
+; making sure that each pass looks structurally correct and produces the
+; results you'd expect.
 (defspec join-concurrent-passes-spec {:num-tests (* n 10)
                                       ;:seed 1666379400858
                                       }
@@ -905,16 +935,6 @@
   "Nanos to seconds"
   [nanos]
   (float (/ nanos 1000000000)))
-
-(defn unbox-reduced
-  "Walks a structure, replacing any reduced values with `[::reduced x]`, so
-  they can be compared for equality."
-  [x]
-  (walk/prewalk (fn [x]
-                  (if (reduced? x)
-                    [::reduced @x]
-                    x))
-                x))
 
 (defn test-fold
   "Runs fold on folder, returning a test.check Result"
