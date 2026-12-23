@@ -414,7 +414,7 @@
                       (loop [i 0]
                         (if (< i n)
                           (if (reduced? (aget accs i))
-                            (recur (unchecked-inc-int i))
+                            (recur (unchecked-inc i))
                             accs)
                           ; Every fold is done
                           (reduced accs)))))
@@ -457,14 +457,14 @@
                       (let [acc (aget accs i)]
                         (if (reduced? acc)
                           ; This fold's accumulator is reduced; we can skip it.
-                          (recur (unchecked-inc-int i)
-                                 (unchecked-inc-int reduced-count))
+                          (recur (unchecked-inc i)
+                                 (unchecked-inc reduced-count))
                           (let [reducer (aget reducers i)
                                 acc'    (reducer acc x)]
                             (aset accs i acc')
-                            (recur (unchecked-inc-int i)
+                            (recur (unchecked-inc i)
                                    (if (reduced? acc')
-                                     (unchecked-inc-int reduced-count)
+                                     (unchecked-inc reduced-count)
                                      reduced-count)))))
                       ; Done with all folds
                       (if (== reduced-count n)
@@ -483,7 +483,7 @@
                                       acc          (unreduced (aget accs i))
                                       acc'         (post-reducer acc)]
                                   (aset accs i acc')
-                                  (recur (unchecked-inc-int i)))
+                                  (recur (unchecked-inc i)))
                                 ; Done
                                 accs))))
                         ; Unlift results back to [old-res new-res]
@@ -508,15 +508,15 @@
                        (if (< i n)
                          (let [acc (aget accs i)]
                            (if (reduced? acc)
-                             (recur (unchecked-inc-int i)
-                                    (unchecked-inc-int reduced-count))
+                             (recur (unchecked-inc i)
+                                    (unchecked-inc reduced-count))
                              (let [combiner (aget combiners i)
                                    x        (aget xs i)
                                    acc'     (combiner acc x)]
                                (aset accs i acc')
-                               (recur (unchecked-inc-int i)
+                               (recur (unchecked-inc i)
                                       (if (reduced? acc')
-                                        (unchecked-inc-int reduced-count)
+                                        (unchecked-inc reduced-count)
                                         reduced-count)))))
                          ; Done with all folds
                          (if (== reduced-count n)
