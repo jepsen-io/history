@@ -1,10 +1,10 @@
-(defproject io.jepsen/history "0.1.10-SNAPSHOT"
+(defproject io.jepsen/history "0.1.10"
   :description "A library for working with Jepsen's histories of concurrent systems."
   :url "https://github.com/jepsen-io/history"
   :license {:name "EPL-2.0 OR GPL-2.0-or-later WITH Classpath-exception-2.0"
             :url "https://www.eclipse.org/legal/epl-2.0/"}
   :dependencies [; Logging
-                 [org.clojure/tools.logging "1.3.1"]
+                 [org.clojure/tools.logging "1.3.2"]
                  ; Control flow, including fast single-threaded reductions
                  [dom-top "1.0.11"]
                  ; Fast reductions
@@ -14,13 +14,13 @@
                  ; Fast data structures
                  [com.aphyr/bifurcan-clj "0.1.6"]
                  ; Errors
-                 [org.clj-commons/slingshot "0.13.0"]]
+                 [org.clj-commons/slingshot "0.14.23"]]
   :profiles {:dev {:dependencies
                    [[com.gfredericks/test.chuck "0.2.15"]
-                    [org.clojure/clojure "1.12.6"]
+                    [org.clojure/clojure "1.12.8"]
                     [org.clojure/test.check "1.1.3"]
                     [org.slf4j/slf4j-simple "2.0.20"]
-                    [cheshire "6.2.0"]
+                    [cheshire "6.2.1"]
                     ]}}
   ; We need to write some Java code later that depends on these interfaces &
   ; defrecords.
